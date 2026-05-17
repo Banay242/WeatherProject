@@ -101,7 +101,7 @@ services:
       - postgres-dwh-volume:/var/lib/postgresql/data #добавил чтобы данные сохранялись при перезапуске контейнера
     restart: always
     ports:
-      - "5432:5432"
+      - "5433:5432"
 
   minio:
     image: minio/minio:RELEASE.2025-02-18T16-25-55Z
