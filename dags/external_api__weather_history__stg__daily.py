@@ -2,23 +2,29 @@ import pendulum
 import logging
 import requests
 import json
+import duckdb
+from psycopg2.extras import execute_values
+
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.operators.empty import EmptyOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
-from airflow.models.variable import Variable
 from airflow.providers.amazon.aws.hooks.s3 import S3Hook
+from airflow.models.variable import Variable
+
 
 # конфиги дага
 OWNER = 'n_bainin'
 DAG_ID = 'external_api__weather_history__stg__daily'
 
 # используемые табл. в даге
-# TARGET_TABLE = 'fct_avg_mag_day_earthquake'
-# SCHEMA_STG = 'stg'
+TARGET_TABLE = 'stg.weather_hourly'
+SCHEMA_STG = 'stg'
 
 # dwh
 PG_CONN = "postgres_dwh"
+MINIO_CONN = "minio_s3"
+
 
 LONG_DESCRIPTION = """
 """
@@ -61,13 +67,13 @@ def get_weather_history(api_key, city_name, date):
         raise
 
 
-def extract_weather_api_s3(execution_date, **context):
+def extract_weather_api_s3(execution_date):
 
-    WEATHER_API_KEY = Variable.get("weather_api_key")
+    weather_api_key = Variable.get("weather_api_key")
 
     weather_data = get_weather_history(
         date=execution_date,
-        api_key=WEATHER_API_KEY,
+        api_key=weather_api_key,
         city_name="Cherepovets"
     )
 
@@ -86,45 +92,104 @@ def extract_weather_api_s3(execution_date, **context):
     return object_name
 
 
-def load_s3_to_stg_postgres(execution_date, **context):
+def load_s3_to_postgres_stg(execution_date, ti):
 
-    s3_hook = S3Hook(aws_conn_id='minio_s3')
+    s3_object_key = ti.xcom_pull(task_ids='t_extract_weather_api_s3')
+    if not s3_object_key:
+        raise ValueError("S3 object key from XCom is empty.")
     bucket_name = "prod"
+    s3_full_path = f's3://{bucket_name}/{s3_object_key}'
 
-    raw_obj_key = context['ti'].xcom_pull(task_ids='t_extract_weather_api_s3')
+    s3_hook = S3Hook(aws_conn_id=MINIO_CONN)
+    pg_hook = PostgresHook(postgres_conn_id=PG_CONN)
 
-    raw_data_str = s3_hook.read_key(raw_obj_key, bucket_name=bucket_name)
-    raw_json = json.loads(raw_data_str)
+    s3_hook = S3Hook(aws_conn_id=MINIO_CONN)
+    s3_conn = s3_hook.get_connection(MINIO_CONN)
 
+    s3_endpoint = s3_conn.extra_dejson.get('endpoint_url', '').replace('http://', '').replace('https://', '')
+    s3_access_key = s3_conn.login
+    s3_secret_key = s3_conn.password
+    s3_use_ssl = 'false' if 'http://' in s3_conn.extra_dejson.get('endpoint_url', '') else 'true'
 
-    forecast_day = raw_json.get("forecast", {}).get('forecastday', [{}])[0]
-    day_data = forecast_day.get('day', {})
+    pg_hook = PostgresHook(postgres_conn_id=PG_CONN)
 
-    logger.info(f"forecast_day is: {forecast_day}")
+    duck_conn = duckdb.connect(database=':memory:')
+    try:
 
-    # processed_rows = []
-    # for day in forecast_day:
+        duck_conn.execute("INSTALL httpfs; LOAD httpfs;")
+        duck_conn.execute(f"""
+                SET s3_endpoint='{s3_endpoint}';
+                SET s3_access_key_id='{s3_access_key}';
+                SET s3_secret_access_key='{s3_secret_key}';
+                SET s3_use_ssl={s3_use_ssl};
+                SET s3_url_style='path';
+            """)
 
+        duck_sql = f"""
+                WITH weather_parsed_source AS (
+                    SELECT 
+                        location.name AS city_name,
+                        location.lat AS latitude,
+                        location.lon AS longitude,
+                        UNNEST(forecast.forecastday).hour AS hour_array
+                    FROM read_json_auto('{s3_full_path}')
+                ),
 
+                hourly_metrics_flattened AS (
+                    SELECT 
+                        city_name,
+                        latitude,
+                        longitude,
+                        CAST(UNNEST(hour_array).time AS TIMESTAMP) AS weather_ts,
+                        CAST(UNNEST(hour_array).temp_c AS NUMERIC(5,2)) AS temp_c,
+                        CAST(UNNEST(hour_array).condition.text AS VARCHAR(255)) AS condition_text,
+                        CAST('{execution_date}' AS DATE) AS w_date
+                    FROM weather_parsed_source
+                )
 
+                SELECT 
+                    city_name,
+                    latitude,
+                    longitude,
+                    weather_ts,
+                    temp_c,
+                    condition_text,
+                    w_date
+                FROM hourly_metrics_flattened;
+            """
 
-    # row = (
-    #     execution_date,
-    #     raw_json.get('location', {}).get('name'),
-    #     day_data.get('avgtemp_c'),
-    #     day_data.get('maxtemp_c'),
-    #
-    # )
-    #
-    # s3_hook = S3Hook(aws_conn_id='minio_s3')
-    # s3_hook.load_string(
-    #     string_data=json.dumps(weather_data),
-    #     key=object_name,
-    #     bucket_name=bucket_name,
-    #     replace=True # перезапишет в случае перезапуска таски идемпотентность
-    # )
-    #
-    # response = s3_hook.get_object()
+        logger.info("Extracting and parsing JSON via DuckDB...")
+        parsed_records = duck_conn.execute(duck_sql).fetchall()
+
+    finally:
+        duck_conn.close()
+
+    if not parsed_records:
+        logger.warning(f"No records parsed for date {execution_date}")
+        return
+
+    logger.info(f"Connecting to Postgres to load data for {execution_date}...")
+    pg_conn = pg_hook.get_conn()
+
+    try:
+        with pg_conn:
+            with pg_conn.cursor() as cursor:
+
+                delete_sql = f"DELETE FROM {TARGET_TABLE} WHERE log_date = %s;"
+                cursor.execute(delete_sql, (execution_date,))
+                logger.info(f"Deleted old records from {TARGET_TABLE} for date {execution_date}")
+
+                insert_sql = f"""
+                        INSERT INTO {TARGET_TABLE} (
+                            city_name, latitude, longitude, weather_ts, temp_c, condition_text, log_date
+                        ) VALUES %s;
+                    """
+                execute_values(cursor, insert_sql, parsed_records)
+                logger.info(f"Successfully inserted {len(parsed_records)} rows into {TARGET_TABLE}")
+
+    finally:
+        pg_conn.close()
+
 
 
 with DAG(
@@ -144,19 +209,19 @@ with DAG(
     )
 
     t_extract_weather_api_s3 = PythonOperator(
-        task_id="raw_api_s3",
+        task_id="t_extract_weather_api_s3",
         python_callable=extract_weather_api_s3,
         op_kwargs={'execution_date': '{{ ds }}'}
     )
 
-    t_load_s3_to_stg_postgres = PythonOperator(
-        task_id="load_s3_to_stg_postgres",
-        python_callable=load_s3_to_stg_postgres,
+    t_load_s3_to_postgres_stg = PythonOperator(
+        task_id="t_load_s3_to_postgres_stg",
+        python_callable=load_s3_to_postgres_stg,
         op_kwargs={'execution_date': '{{ ds }}'}
     )
 
     (
         start >>
         t_extract_weather_api_s3 >>
-        t_load_s3_to_stg_postgres
+        t_load_s3_to_postgres_stg
     )
